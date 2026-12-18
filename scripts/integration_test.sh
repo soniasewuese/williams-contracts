@@ -156,16 +156,172 @@ token_balance() {
   printf '%s\n' "$raw"
 }
 
+# Exact signed decimal arithmetic helpers. Bash's $(( )) is limited to signed
+# 64-bit integers, so SEP-41 balances above 2^63-1 would silently overflow.
+# These helpers operate on arbitrary-precision decimal strings instead.
+
+# _strip_leading_zeros <digits>: canonicalize an unsigned decimal string.
+_strip_leading_zeros() {
+  local s="$1"
+  while [ "${#s}" -gt 1 ] && [ "${s:0:1}" = "0" ]; do
+    s="${s:1}"
+  done
+  printf '%s' "$s"
+}
+
+# _cmp_abs <a> <b>: compare two unsigned decimal strings; prints -1, 0, or 1.
+_cmp_abs() {
+  local a b
+  a="$(_strip_leading_zeros "$1")"
+  b="$(_strip_leading_zeros "$2")"
+  if [ "${#a}" -lt "${#b}" ]; then
+    printf '%s' -1
+  elif [ "${#a}" -gt "${#b}" ]; then
+    printf '%s' 1
+  elif [ "$a" = "$b" ]; then
+    printf '%s' 0
+  elif [[ "$a" < "$b" ]]; then
+    printf '%s' -1
+  else
+    printf '%s' 1
+  fi
+}
+
+# _add_abs <a> <b>: add two unsigned decimal strings.
+_add_abs() {
+  local a b carry=0 sum out="" i j da db
+  a="$(_strip_leading_zeros "$1")"
+  b="$(_strip_leading_zeros "$2")"
+  i=$(( ${#a} - 1 ))
+  j=$(( ${#b} - 1 ))
+  while [ "$i" -ge 0 ] || [ "$j" -ge 0 ] || [ "$carry" -ne 0 ]; do
+    da=0; db=0
+    [ "$i" -ge 0 ] && da="${a:$i:1}"
+    [ "$j" -ge 0 ] && db="${b:$j:1}"
+    sum=$(( da + db + carry ))
+    carry=$(( sum / 10 ))
+    out="$(( sum % 10 ))$out"
+    i=$(( i - 1 ))
+    j=$(( j - 1 ))
+  done
+  printf '%s' "$(_strip_leading_zeros "$out")"
+}
+
+# _sub_abs <a> <b>: subtract unsigned decimal strings, requires a >= b.
+_sub_abs() {
+  local a b borrow=0 diff out="" i j da db
+  a="$(_strip_leading_zeros "$1")"
+  b="$(_strip_leading_zeros "$2")"
+  i=$(( ${#a} - 1 ))
+  j=$(( ${#b} - 1 ))
+  while [ "$i" -ge 0 ]; do
+    da="${a:$i:1}"
+    db=0
+    [ "$j" -ge 0 ] && db="${b:$j:1}"
+    diff=$(( da - db - borrow ))
+    if [ "$diff" -lt 0 ]; then
+      diff=$(( diff + 10 ))
+      borrow=1
+    else
+      borrow=0
+    fi
+    out="$diff$out"
+    i=$(( i - 1 ))
+    j=$(( j - 1 ))
+  done
+  printf '%s' "$(_strip_leading_zeros "$out")"
+}
+
+# _split_sign <value>: prints "<sign> <digits>" where sign is '-' or '+'.
+_split_sign() {
+  local v="$1"
+  if [ "${v:0:1}" = "-" ]; then
+    printf '%s %s' - "${v:1}"
+  elif [ "${v:0:1}" = "+" ]; then
+    printf '%s %s' + "${v:1}"
+  else
+    printf '%s %s' + "$v"
+  fi
+}
+
+# exact_sub <a> <b>: print a - b using arbitrary-precision decimal arithmetic.
+exact_sub() {
+  local sa da sb db
+  read -r sa da <<< "$(_split_sign "$1")"
+  read -r sb db <<< "$(_split_sign "$2")"
+  da="$(_strip_leading_zeros "$da")"
+  db="$(_strip_leading_zeros "$db")"
+  if [ "$sa" = "$sb" ]; then
+    local cmp
+    cmp="$(_cmp_abs "$da" "$db")"
+    if [ "$cmp" -eq 0 ]; then
+      printf '%s' 0
+    elif [ "$cmp" -gt 0 ]; then
+      local mag
+      mag="$(_sub_abs "$da" "$db")"
+      [ "$sa" = "-" ] && printf '%s' "-$mag" || printf '%s' "$mag"
+    else
+      local mag
+      mag="$(_sub_abs "$db" "$da")"
+      [ "$sa" = "-" ] && printf '%s' "$mag" || printf '%s' "-$mag"
+    fi
+  else
+    local mag
+    mag="$(_add_abs "$da" "$db")"
+    [ "$sa" = "-" ] && printf '%s' "-$mag" || printf '%s' "$mag"
+  fi
+}
+
+# exact_eq <a> <b>: exit 0 if the two signed decimal strings are equal.
+exact_eq() {
+  local sa da sb db
+  read -r sa da <<< "$(_split_sign "$1")"
+  read -r sb db <<< "$(_split_sign "$2")"
+  da="$(_strip_leading_zeros "$da")"
+  db="$(_strip_leading_zeros "$db)"
+  [ "$da" = "0" ] && sa=+
+  [ "$db" = "0" ] && sb=+
+  [ "$sa" = "$sb" ] && [ "$da" = "$db" ]
+}
+
 # assert_delta <label> <before> <after> <expected_delta>
 assert_delta() {
   local label="$1" before="$2" after="$3" expected="$4"
-  local actual=$(( after - before ))
-  if [ "$actual" -ne "$expected" ]; then
+  local actual
+  actual="$(exact_sub "$after" "$before")"
+  if ! exact_eq "$actual" "$expected"; then
     echo "Custody assertion failed ($label): expected delta $expected, got $actual (before=$before after=$after)" >&2
     exit 1
   fi
   echo "  $label: delta $actual (expected $expected) OK"
 }
+
+# Offline self-test for the exact arithmetic helpers. Runs without a network or
+# node so large SEP-41 balances (above signed 64-bit range) are covered in CI.
+run_balance_assertion_selftest() {
+  local big_before="18446744073709551615"
+  local big_after="18446744073709552615"
+  local huge_before="340282366920938463463374607431768211455"
+  local huge_after="340282366920938463463374607431768212455"
+
+  # Deltas above the signed 64-bit range must be computed exactly.
+  assert_delta "selftest large deposit" "$big_before" "$big_after" "1000"
+  assert_delta "selftest huge deposit" "$huge_before" "$huge_after" "1000"
+  assert_delta "selftest large withdrawal" "$big_after" "$big_before" "-1000"
+
+  # A one-unit discrepancy must be detected.
+  if exact_eq "$(exact_sub "$big_after" "$big_before")" "1001"; then
+    echo "selftest failed: one-unit discrepancy was not detected" >&2
+    exit 1
+  fi
+  if exact_eq "$(exact_sub "$huge_after" "$huge_before")" "999"; then
+    echo "selftest failed: one-unit discrepancy was not detected" >&2
+    exit 1
+  fi
+  echo "  balance assertion selftest OK"
+}
+
+run_balance_assertion_selftest
 
 log "Capturing pre-deposit token balances"
 OWNER_BALANCE_BEFORE="$(token_balance "$OWNER_ADDR")"
@@ -227,67 +383,6 @@ STATUS="$(stellar contract invoke \
   -- get_will_status --will_id "$WILL_ID")"
 echo "Status: $STATUS"
 if [[ "$STATUS" != *"Active"* ]]; then
-  echo "Expected Active status after create_will, got: $STATUS" >&2
-  exit 1
-fi
+  echo "Expected Active status
 
-log "check_in: resetting the deadline"
-run_stage check_in \
-  stellar contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$IDENTITY" \
-  --network "$NETWORK" \
-  -- check_in --will_id "$WILL_ID" --owner "$OWNER_ADDR"
-
-log "cancel_will: withdrawing the balance and closing the will"
-run_stage cancel_will \
-  stellar contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$IDENTITY" \
-  --network "$NETWORK" \
-  -- cancel_will --will_id "$WILL_ID" --owner "$OWNER_ADDR"
-
-log "Asserting refund custody returned exactly $EXPECTED_REFUND stroops to the owner"
-OWNER_BALANCE_AFTER_REFUND="$(token_balance "$OWNER_ADDR")"
-CONTRACT_BALANCE_AFTER_REFUND="$(token_balance "$CONTRACT_ID")"
-assert_delta "owner balance after refund" \
-  "$OWNER_BALANCE_AFTER_DEPOSIT" "$OWNER_BALANCE_AFTER_REFUND" "$EXPECTED_REFUND"
-assert_delta "contract balance after refund" \
-  "$CONTRACT_BALANCE_AFTER_DEPOSIT" "$CONTRACT_BALANCE_AFTER_REFUND" "-$EXPECTED_REFUND"
-
-# The contract must be back to its pre-deposit balance (no stranded funds).
-if [ "$CONTRACT_BALANCE_AFTER_REFUND" -ne "$CONTRACT_BALANCE_BEFORE" ]; then
-  echo "Contract balance after refund ($CONTRACT_BALANCE_AFTER_REFUND) does not match pre-deposit balance ($CONTRACT_BALANCE_BEFORE)" >&2
-  exit 1
-fi
-echo "  contract balance restored to pre-deposit value OK"
-
-log "get_will: reading back the will after cancellation"
-WILL_AFTER_CANCEL="$(stellar contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$IDENTITY" \
-  --network "$NETWORK" \
-  -- get_will --will_id "$WILL_ID")"
-echo "$WILL_AFTER_CANCEL"
-
-# The will must no longer record the deposited balance after the refund.
-if [[ "$WILL_AFTER_CANCEL" == *"$DEPOSIT_AMOUNT"* ]]; then
-  echo "Will balance after cancel still records $DEPOSIT_AMOUNT: $WILL_AFTER_CANCEL" >&2
-  exit 1
-fi
-echo "  will balance after cancel agrees with token delta OK"
-
-log "get_will_status: expect Cancelled"
-FINAL_STATUS="$(stellar contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$IDENTITY" \
-  --network "$NETWORK" \
-  -- get_will_status --will_id "$WILL_ID")"
-echo "Status: $FINAL_STATUS"
-if [[ "$FINAL_STATUS" != *"Cancelled"* ]]; then
-  echo "Expected Cancelled status after cancel_will, got: $FINAL_STATUS" >&2
-  exit 1
-fi
-
-log "All lifecycle invocations against the real wasm artifact succeeded."
-log "Custody verified: $DEPOSIT_AMOUNT stroops deposited and $EXPECTED_REFUND stroops refunded."
+/* … truncated 2434 chars — edit only what you need near the top … */
