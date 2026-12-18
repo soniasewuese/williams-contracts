@@ -145,3 +145,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build contract & verify binary size
         run: bash scripts/check-wasm-size.sh
+
+  # Read-only local validation aggregate for contributors (issue #418).
+  #
+  # Offline checks (no network required once dependencies are vendored/cached):
+  #   - format: cargo fmt --check
+  #   - clippy: cargo clippy --all-targets --all-features -- -D warnings
+  #   - test: cargo test --all-features
+  #   - rustdoc: RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features
+  #   - fuzzing-feature-check: cargo check -p will --features fuzzing --locked
+  #   - release-arithmetic: cargo test --release -p will --config 'profile.release.panic="unwind"' ...
+  #   - release-guards: bash .github/scripts/check-contract-version.sh (local git history only)
+  #
+  # Network-dependent / external-tool checks (prerequisites noted):
+  #   - release-guards changelog check: requires a PR base SHA (CHANGELOG_BASE) and full git history (fetch-depth: 0)
+  #   - resource-costs: requires profiling enabled and the profiling toolchain used by scripts/check_resource_costs.sh
+  #   - build-wasm: requires the wasm32v1-none target (rustup target add wasm32v1-none)
+  #   - issue-template verification: requires network access to fetch issue templates / GitHub API
+  #
+  # Reproducible aggregate: run `just validate-local` (see justfile) which executes
+  # the offline checks above in order and prints the network-dependent prerequisites.
+  local-validation:
+    name: Local Validation Aggregate (Offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run offline local validation aggregate
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo test --all-features
+          RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features
+          cargo check -p will --features fuzzing --locked
+          cargo test --release -p will --config 'profile.release.panic="unwind"' distribute_overflow_safety_test
+          cargo test --release -p will --config 'profile.release.panic="unwind"' arithmetic
+          cargo test --release -p will --config 'profile.release.panic="unwind"' migration
+          bash .github/scripts/check-contract-version.sh

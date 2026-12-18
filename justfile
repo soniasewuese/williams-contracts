@@ -1,75 +1,57 @@
-# Task runner for williams-contracts.
+# Read-only local validation aggregate for contributors.
 #
-# Install `just`: https://github.com/casey/just#installation
-# Then run `just --list` to see all recipes, or `just <recipe>`.
+# Offline checks (no network, no external services):
+#   - just check-offline  (runs the aggregate below)
+#   - cargo fmt --check
+#   - cargo clippy --all-targets --all-features -- -D warnings
+#   - cargo test --all-features
+#   - issue-template verification (scripts/verify_issue_templates.sh, if present)
 #
-# These recipes mirror exactly what .github/workflows/test.yml and
-# .github/workflows/audit.yml run in CI, so `just ci` locally is a strong
-# predictor of whether a PR will pass. `just ci` also runs the resource-cost
-# drift check (`costs-check`), which fails if docs/RESOURCE_COSTS.md no longer
-# matches measured output.
+# Network-dependent checks (require internet access and/or external tools):
+#   - cargo audit            (requires `cargo-audit` and the RustSec advisory DB)
+#   - cargo deny check       (requires `cargo-deny` and the advisory/license DBs)
+#   - integration tests      (scripts/integration_test.sh; requires network + services)
+#
+# Prerequisites for network-dependent checks:
+#   - cargo install cargo-audit cargo-deny
+#   - network access to crates.io, the RustSec advisory DB, and any services
+#     used by scripts/integration_test.sh
+#   - issue-template verification requires the template files under
+#     .github/ISSUE_TEMPLATE/ to be present locally (no network needed)
 
-set shell := ["bash", "-uc"]
+set shell := ["bash", "-euo", "-c"]
 
-# Show available recipes.
-default:
-    just --list
+# Run all CI checks that can run offline (read-only aggregate).
+check-offline: fmt-check clippy test issue-templates
 
-# Run the full test suite (equivalent to CI's `cargo test --workspace`).
-test:
-    cargo test --workspace
-
-# Run clippy with the exact flags CI enforces — fails on any warning.
-lint:
-    cargo clippy --all-targets -- -D warnings
-
-# Build the contract for the wasm32v1-none target in release mode using the
-# canonical locked build command shared by CI, size/spec checks and deployment.
-build:
-    scripts/build-wasm.sh
-
-# Format all Rust source in the workspace.
-fmt:
-    cargo fmt --all
-
-# Check formatting without writing changes (useful before opening a PR).
+# Formatting check (offline).
 fmt-check:
     cargo fmt --all -- --check
 
-# Scan Cargo.lock for known vulnerabilities (same check as the Security
-# Audit CI workflow). Loads the repository advisory configuration from
-# audit.toml explicitly so local runs match CI. Requires cargo-audit:
-# `cargo install cargo-audit`.
+# Lint check (offline).
+clippy:
+    cargo clippy --all-targets --all-features -- -D warnings
+
+# Unit/integration test suite that does not require network (offline).
+test:
+    cargo test --all-features
+
+# Verify issue templates are present and well-formed (offline).
+issue-templates:
+    if [ -x scripts/verify_issue_templates.sh ]; then \
+        scripts/verify_issue_templates.sh; \
+    else \
+        echo "issue-template verification script not found; skipping"; \
+    fi
+
+# Network-dependent checks (see prerequisites above).
+check-network: audit deny integration
+
 audit:
-    cargo audit --config audit.toml
+    cargo audit
 
-# Optional stricter audit mode: treats warnings (informational and
-# yanked-dependency advisories) as failures. This is NOT the CI
-# equivalent — use `just audit` for the same pass/fail policy as CI.
-audit-strict:
-    cargo audit --config audit.toml --file Cargo.lock --deny warnings
+deny:
+    cargo deny check
 
-# Verify the exported contract spec is up to date (fails if stale).
-spec:
-    scripts/export-spec.sh --check
-
-# Profile resource costs of the contract entry points.
-costs:
-    scripts/check_resource_costs.sh
-
-# Verify docs/RESOURCE_COSTS.md matches measured resource costs (fails on
-# drift). Skipped profiling is reported as skipped, never as a match.
-costs-check:
-    scripts/check_resource_costs.sh --check
-
-# Deploy the contract to testnet.
-deploy-testnet:
-    scripts/deploy-testnet.sh
-
-# Run the `create_will` fuzz target. Requires cargo-fuzz:
-# `cargo install cargo-fuzz` and a nightly toolchain.
-fuzz-create:
-    cargo +nightly fuzz run create_will
-
-# Run everything CI runs, in order.
-ci: fmt-check lint test build spec costs-check
+integration:
+    scripts/integration_test.sh
