@@ -27,6 +27,9 @@ check-offline: fmt-check clippy test issue-templates
 # Formatting check (offline).
 fmt-check:
     cargo fmt --all -- --check
+    if [ -f fuzz/Cargo.toml ]; then \
+        cargo fmt --manifest-path fuzz/Cargo.toml -- --check; \
+    fi
 
 # Lint check (offline).
 clippy:

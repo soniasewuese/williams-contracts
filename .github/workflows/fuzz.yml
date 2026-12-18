@@ -27,6 +27,21 @@ env:
   FUZZ_CORPUS_DIR: fuzz/corpus
 
 jobs:
+  fmt-check:
+    name: Check fuzz crate formatting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting of independent fuzz crate
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
   resolve-targets:
     name: Resolve fuzz targets
     runs-on: ubuntu-latest
@@ -201,6 +216,3 @@ jobs:
             ${{ env.FUZZ_CORPUS_DIR }}/${{ matrix.target }}
           if-no-files-found: ignore
           retention-days: 30
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>
